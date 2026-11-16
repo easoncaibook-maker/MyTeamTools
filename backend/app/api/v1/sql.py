@@ -31,12 +31,9 @@ class SessionUpdateRequest(BaseModel):
 
 
 class CustomSQLRequest(BaseModel):
-    sql_type: str
-    table_name: str
-    fields: List[str] = []
-    values: Dict[str, Any] = {}
-    conditions: List[Dict[str, Any]] = []
-    options: Optional[Dict[str, Any]] = None
+    script: str
+    params: List[Dict[str, Any]] = []
+    rows: List[Dict[str, Any]] = []
 
 
 class LicenseTextParseRequest(BaseModel):
@@ -155,15 +152,93 @@ async def parse_seatmap(file: UploadFile = File(...)):
                     row_data[header] = sheet.cell(row=row_idx, column=headers.index(header) + 1).value
             data.append(row_data)
 
+        session_col = 'Session_lngSessionId'
+        sessions: list = []
+        seen = set()
+        for row_data in data:
+            sid = row_data.get(session_col)
+            if sid is None or sid == '':
+                continue
+            sid_val = int(sid) if isinstance(sid, (int, float)) else sid
+            if sid_val not in seen:
+                seen.add(sid_val)
+                sessions.append(sid_val)
+
         return {
             "success": True,
             "data": data,
             "columns": status_columns,
             "total_rows": len(data),
-            "total_columns": len(status_columns)
+            "total_columns": len(status_columns),
+            "sessions": sessions,
+            "session_count": len(sessions)
         }
     except Exception as e:
         logger.error(f"Parse seatmap failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/parse-params-excel")
+async def parse_params_excel(file: UploadFile = File(...)):
+    """解析参数 Excel:首行为参数名,每行一组参数值"""
+    try:
+        import io
+        from openpyxl import load_workbook
+
+        filename = (file.filename or "").lower()
+        if not filename.endswith((".xlsx", ".xlsm")):
+            raise HTTPException(status_code=400, detail="仅支持 .xlsx / .xlsm 文件")
+
+        contents = await file.read()
+        wb = load_workbook(io.BytesIO(contents), data_only=True)
+        sheet = wb.active
+
+        headers = [cell.value for cell in sheet[1]]
+        param_names: List[str] = []
+        for h in headers:
+            if h is None:
+                continue
+            name = str(h).strip()
+            if name and name not in param_names:
+                param_names.append(name)
+
+        if not param_names:
+            raise HTTPException(status_code=400, detail="Excel 首行没有可用的参数名")
+
+        rows: List[Dict[str, Any]] = []
+        for row_idx in range(2, sheet.max_row + 1):
+            row_data: Dict[str, Any] = {}
+            has_value = False
+            for col_idx, name in enumerate(headers, start=1):
+                if not name:
+                    continue
+                name = str(name).strip()
+                if not name:
+                    continue
+                value = sheet.cell(row=row_idx, column=col_idx).value
+                if isinstance(value, datetime):
+                    value = value.strftime("%Y-%m-%d")
+                elif isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                row_data[name] = value
+                if value not in (None, ""):
+                    has_value = True
+            if has_value:
+                rows.append(row_data)
+
+        if not rows:
+            raise HTTPException(status_code=400, detail="Excel 中没有数据行")
+
+        return {
+            "success": True,
+            "param_names": param_names,
+            "rows": rows,
+            "row_count": len(rows)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Parse params excel failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -196,7 +271,6 @@ async def generate_custom_sql(request: CustomSQLRequest):
             action="generate_custom",
             params=request.model_dump()
         ))
-
         return result
     except Exception as e:
         logger.error(f"Custom SQL generate failed: {e}", exc_info=True)
