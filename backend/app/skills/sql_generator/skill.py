@@ -2,12 +2,16 @@ from typing import Dict, Any, List
 from core import BaseSkill, SkillInfo, SkillInput, SkillOutput
 from core.skill_registry import register_skill
 import logging
+import re
 import time
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
 SKILL_NAME = "sql_generator"
+
+PARAM_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
+IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$#.]*")
 
 
 @register_skill(SKILL_NAME)
@@ -37,7 +41,7 @@ class SQLGeneratorSkill(BaseSkill):
                 "generate": self._generate_sql,
                 "generate_license": self._generate_license_sql,
                 "update_seat_status": self._generate_seat_status_sql,
-                "generate_custom": self._generate_custom_sql,
+                "generate_custom": self._render_custom_script,
                 "batch_from_excel": self._batch_from_excel,
                 "validate": self._validate_sql,
                 "parse_license_text": self._parse_license_text,
@@ -187,11 +191,11 @@ where Cinema_strName = @CinemaName;"""
         }
 
     async def _generate_seatmap_sql(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """生成座位图调整SQL - 仅针对已修改的座位"""
-        logger.info(f"Generating Seat Map SQL - Modified Seats Only")
+        """生成座位图调整SQL - 支持多场次(batch sessions)"""
+        logger.info("Generating Seat Map SQL - Multi-session aware")
 
         modified_seats = params.get("modified_seats", [])
-        session_id = params.get("session_id")
+        default_session_id = params.get("session_id")
 
         if not modified_seats:
             return {
@@ -201,103 +205,115 @@ where Cinema_strName = @CinemaName;"""
                 "statement_count": 0
             }
 
+        # 兼容:每个 seat 取自己的 sessionId,缺省时回退顶层
+        for s in modified_seats:
+            if not s.get("sessionId") and default_session_id:
+                s["sessionId"] = default_session_id
+
+        session_ids = sorted({s["sessionId"] for s in modified_seats if s.get("sessionId")})
+        if not session_ids:
+            return {
+                "sql": "-- 错误: 座位未携带 sessionId 且未提供顶层 session_id",
+                "script_type": "seatmap",
+                "error": "缺 sessionId",
+                "statement_count": 0
+            }
+
+        # 按 (sessionId, rowId) 分组
+        grouped: Dict[tuple, list] = {}
+        for seat in modified_seats:
+            sid = seat.get("sessionId")
+            rid = seat.get("rowId")
+            grouped.setdefault((sid, rid), []).append(seat)
+
         created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         status_mapping = {
-            0: "不可用",
-            1: "可用",
-            33: "边界",
-            65: "已售",
-            513: "锁定",
-            545: "已预订",
-            577: "已使用"
+            0: "不可用", 1: "可用", 33: "边界", 65: "已售",
+            513: "锁定", 545: "已预订", 577: "已使用"
         }
 
-        row_ids = list(set([s.get("rowId") for s in modified_seats if s.get("rowId")]))
-
         sql_statements = [
-            f"-- 座位图调整脚本 (仅修改的座位)",
-            f"-- tblSession_Row_Allocation",
+            "-- 座位图调整脚本 (多场次批次)",
+            "-- 目标表: tblSession_Row_Allocation",
             f"-- 生成时间: {created_at}",
-            f"-- Session ID: {session_id}",
-            f"-- 修改座位数量: {len(modified_seats)}",
+            f"-- 涉及场次: {len(session_ids)} 个 ({', '.join(str(s) for s in session_ids)})",
+            f"-- 修改座位总数: {len(modified_seats)}",
+            f"-- 涉及 (session, row) 组合数: {len(grouped)}",
             "",
             "-- ============================================================================",
-            "-- 修改说明:",
-            "-- 本脚本仅更新已修改的座位，不再更新所有座位",
+            "-- 脚本说明:",
+            "--   按 (session_id, row_id) 合并 UPDATE,每段语句只 SET 实际改动的列",
             "-- ============================================================================",
             ""
         ]
 
-        grouped_by_row = {}
-        for seat in modified_seats:
-            row_id = seat.get("rowId")
-            if row_id not in grouped_by_row:
-                grouped_by_row[row_id] = []
-            grouped_by_row[row_id].append(seat)
-
-        for row_id, seats in grouped_by_row.items():
-            sql_statements.append(f"-- 场次 {session_id}, 行 {row_id} 座位更新")
-
         grouped_sqls = []
-        for row_id, seats in grouped_by_row.items():
+        row_ids_per_session: Dict[int, set] = {}
+
+        for (sid, rid), seats in grouped.items():
+            row_ids_per_session.setdefault(sid, set()).add(rid)
+
+            sql_statements.append(f"-- 场次 {sid}, 行 {rid}")
+
             set_clauses = []
             for seat in seats:
-                col_id = seat.get("colId")
-                col_name = seat.get("colName")
-                new_value = seat.get("newValue")
-                old_value = seat.get("oldValue")
-                status_desc = status_mapping.get(new_value, f"状态{new_value}")
-
-                set_clause = f"    {col_name} = {new_value}"
-                set_clauses.append(set_clause)
-
+                col_name = seat.get("colName") or f"SessionRA_intSeatStatus{int(seat.get('colId', 0)):02d}"
+                new_val = seat.get("newValue")
+                old_val = seat.get("oldValue")
+                desc = status_mapping.get(new_val, f"状态{new_val}")
+                set_clauses.append(f"    {col_name} = {new_val}")
                 sql_statements.append(
-                    f"-- 场次 {session_id}, 行 {row_id}, 座位编号 {col_id} ({col_name}): {status_desc} ({old_value} -> {new_value})"
+                    f"--   {col_name} ({seat.get('colId')}): {desc} ({old_val} -> {new_val})"
                 )
 
-            # 行级 UPDATE:只 SET 改过的列,未在 SET 列表的列保持原值
             update_sql = f"""UPDATE tblSession_Row_Allocation
 SET
 {', '.join(set_clauses)}
-WHERE Session_lngSessionId = {session_id}
-AND ScreenD_bytGridRowId = {row_id};
+WHERE Session_lngSessionId = {sid}
+AND ScreenD_bytGridRowId = {rid};
 """
             grouped_sqls.append(update_sql)
 
         sql_statements.append("")
         sql_statements.append("-- ============================================================================")
-        sql_statements.append("-- 批量更新语句(按行合并,每行内仅更新实际改动的列)")
+        sql_statements.append("-- 批量更新语句")
         sql_statements.append("-- ============================================================================")
         sql_statements.append("")
         sql_statements.extend(grouped_sqls)
 
-        verification_sql = f"""
--- ============================================================================
--- 查询验证脚本
--- ============================================================================
+        # 验证 SQL: 按每个 session 各自列出行号
+        verify_parts = []
+        for sid in sorted(row_ids_per_session.keys()):
+            rids = sorted(row_ids_per_session[sid])
+            verify_parts.append(
+                f"SELECT Session_lngSessionId AS SessionId, ScreenD_bytGridRowId AS RowId, "
+                f"SessionRA_intSeatStatus01, SessionRA_intSeatStatus02, SessionRA_intSeatStatus03, "
+                f"SessionRA_intSeatStatus04, SessionRA_intSeatStatus05, SessionRA_intSeatStatus06, "
+                f"SessionRA_intSeatStatus07, SessionRA_intSeatStatus08, SessionRA_intSeatStatus09, "
+                f"SessionRA_intSeatStatus10 "
+                f"FROM tblSession_Row_Allocation "
+                f"WHERE Session_lngSessionId = {sid} "
+                f"AND ScreenD_bytGridRowId IN ({', '.join(str(r) for r in rids)}) "
+                f"ORDER BY ScreenD_bytGridRowId;"
+            )
 
--- 查看本次修改的行(每个 row 的全部状态列)
-SELECT
-    Session_lngSessionId AS SessionId,
-    ScreenD_bytGridRowId AS RowId,
-    SessionRA_intSeatStatus01, SessionRA_intSeatStatus02, SessionRA_intSeatStatus03,
-    SessionRA_intSeatStatus04, SessionRA_intSeatStatus05, SessionRA_intSeatStatus06,
-    SessionRA_intSeatStatus07, SessionRA_intSeatStatus08, SessionRA_intSeatStatus09,
-    SessionRA_intSeatStatus10
-FROM tblSession_Row_Allocation
-WHERE Session_lngSessionId = {session_id}
-AND ScreenD_bytGridRowId IN ({', '.join([str(r) for r in row_ids])})
-ORDER BY Session_lngSessionId, ScreenD_bytGridRowId;"""
+        verification_sql = (
+            "\n-- ============================================================================\n"
+            "-- 查询验证脚本 (按场次)\n"
+            "-- ============================================================================\n\n"
+            + "\n\n".join(verify_parts)
+            + "\n"
+        )
 
         sql_statements.append(verification_sql)
 
         return {
             "sql": "\n".join(sql_statements),
             "script_type": "seatmap",
-            "session_id": session_id,
+            "session_ids": session_ids,
             "modified_seats_count": len(modified_seats),
-            "modified_rows": len(row_ids),
+            "modified_groups": len(grouped),
             "statement_count": len(grouped_sqls) + 1
         }
 
@@ -536,85 +552,84 @@ ORDER BY Session_lngSessionId, ScreenD_bytGridRowId, ScreenD_bytGridColId;"""
             "statement_count": len(grouped_sqls) + 1
         }
 
-    async def _generate_custom_sql(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """生成自定义SQL脚本"""
-        logger.info(f"Generating Custom SQL: {params.get('sql_type')}")
+    async def _render_custom_script(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """按参数渲染自定义脚本模板，支持 Excel 多行批量生成"""
+        logger.info("Rendering custom script template")
 
-        sql_type = params.get("sql_type", "select").lower()
-        table_name = params.get("table_name")
-        fields = params.get("fields", [])
-        values = params.get("values", {})
-        conditions = params.get("conditions", [])
-        options = params.get("options") or {}
+        template = params.get("script") or ""
+        param_defs = params.get("params") or []
+        rows = params.get("rows") or []
 
-        sql_statements = []
+        if not template.strip():
+            raise ValueError("脚本内容为空")
 
-        if sql_type == "select":
-            field_list = ", ".join(fields) if fields else "*"
-            sql = f"SELECT {field_list}\nFROM {table_name}"
+        defs: Dict[str, Dict[str, Any]] = {}
+        for p in param_defs:
+            name = str(p.get("name") or "").strip()
+            if name:
+                defs[name] = {"type": (p.get("type") or "string").lower(), "value": p.get("value")}
 
-            if conditions:
-                where_clauses = []
-                for cond in conditions:
-                    col = cond.get("column")
-                    op = cond.get("operator", "=")
-                    val = cond.get("value")
-                    where_clauses.append(f"{col} {op} '{val}'")
-                sql += f"\nWHERE {' AND '.join(where_clauses)}"
+        if not defs:
+            raise ValueError("未定义任何参数")
 
-            sql_statements.append(sql)
+        used = list(dict.fromkeys(PARAM_PLACEHOLDER_RE.findall(template)))
+        undefined = [n for n in used if n not in defs]
+        if undefined:
+            raise ValueError(f"脚本引用了未定义的参数: {', '.join(undefined)}")
 
-        elif sql_type == "insert":
-            if not values:
-                values = {f: "" for f in fields}
+        unused = [n for n in defs if n not in used]
+        value_sets = rows if rows else [{name: d["value"] for name, d in defs.items()}]
 
-            columns = ", ".join(values.keys())
-            value_list = ", ".join([f"'{v}'" for v in values.values()])
-            sql = f"INSERT INTO {table_name} ({columns})\nVALUES ({value_list})"
-            sql_statements.append(sql)
+        rendered: List[str] = []
+        for idx, row_values in enumerate(value_sets, start=1):
+            missing = [n for n in used if row_values.get(n) in (None, "")]
+            if missing:
+                where = f"第 {idx} 行数据" if rows else "参数区"
+                raise ValueError(f"{where}缺少参数值: {', '.join(missing)}")
 
-        elif sql_type == "update":
-            set_clause = ", ".join([f"{k} = '{v}'" for k, v in values.items()])
-            sql = f"UPDATE {table_name}\nSET {set_clause}"
+            ctx = {n: self._format_param_value(n, defs[n]["type"], row_values.get(n)) for n in used}
+            rendered.append(PARAM_PLACEHOLDER_RE.sub(lambda m: ctx[m.group(1)], template))
 
-            if conditions:
-                where_clauses = []
-                for cond in conditions:
-                    col = cond.get("column")
-                    op = cond.get("operator", "=")
-                    val = cond.get("value")
-                    where_clauses.append(f"{col} {op} '{val}'")
-                sql += f"\nWHERE {' AND '.join(where_clauses)}"
-
-            sql_statements.append(sql)
-
-        elif sql_type == "delete":
-            sql = f"DELETE FROM {table_name}"
-
-            if conditions:
-                where_clauses = []
-                for cond in conditions:
-                    col = cond.get("column")
-                    op = cond.get("operator", "=")
-                    val = cond.get("value")
-                    where_clauses.append(f"{col} {op} '{val}'")
-                sql += f"\nWHERE {' AND '.join(where_clauses)}"
-
-            sql_statements.append(sql)
-
-        if options.get("add_transaction"):
-            sql_statements = [f"BEGIN TRANSACTION;\n{sql}\nCOMMIT;" for sql in sql_statements]
-
-        if options.get("uppercase_keywords"):
-            sql_statements = [sql.upper() for sql in sql_statements]
+        if rows:
+            parts = []
+            for idx, (values, sql_text) in enumerate(zip(value_sets, rendered), start=1):
+                summary = ", ".join(f"{n}={values.get(n)}" for n in used)
+                parts.append(f"-- ===== 第 {idx} 条 =====\n-- 参数: {summary}\n{sql_text}")
+            header = (
+                f"-- 自定义脚本批量生成: 共 {len(rendered)} 条\n"
+                f"-- 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            )
+            sql = header + "\n\n".join(parts)
+        else:
+            sql = rendered[0]
 
         return {
-            "sql": "\n\n".join(sql_statements),
+            "sql": sql,
             "script_type": "custom",
-            "sql_type": sql_type,
-            "table_name": table_name,
-            "count": len(sql_statements)
+            "count": len(rendered),
+            "param_names": list(defs.keys()),
+            "unused_params": unused
         }
+
+    def _format_param_value(self, name: str, ptype: str, value: Any) -> str:
+        """按参数类型格式化取值:字符串/日期加引号,数字与标识符裸输出"""
+        text = "" if value is None else str(value).strip()
+
+        if ptype == "number":
+            try:
+                num = float(text)
+            except ValueError:
+                raise ValueError(f"参数 {name} 的值 '{text}' 不是合法数字")
+            return str(int(num)) if num.is_integer() else str(num)
+
+        if ptype == "identifier":
+            if not text:
+                raise ValueError(f"参数 {name} 的值不能为空")
+            if not IDENTIFIER_RE.fullmatch(text):
+                raise ValueError(f"参数 {name} 的值 '{text}' 不是合法标识符")
+            return text
+
+        return "'" + text.replace("'", "''") + "'"
 
     async def _batch_from_excel(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """从Excel批量生成SQL"""
