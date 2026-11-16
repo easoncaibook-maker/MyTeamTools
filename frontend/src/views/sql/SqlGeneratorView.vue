@@ -261,7 +261,23 @@ Site Id = 13299"
                   <el-tag type="info">目标表: tblSession_Row_Allocation</el-tag>
                 </div>
 
-                <div class="form-group">
+                <div v-if="hasMultiSession" class="form-group">
+                  <label>场次切换 (共 {{ seatMapSessions.length }} 个场次,可分别框选同一行号的不同座位)</label>
+                  <div class="session-chips">
+                    <el-chip
+                      v-for="sid in seatMapSessions"
+                      :key="sid"
+                      :type="activeSessionId === sid ? 'primary' : 'info'"
+                      :effect="activeSessionId === sid ? 'dark' : 'plain'"
+                      class="session-chip"
+                      @click="activeSessionId = sid"
+                    >
+                      Session {{ sid }}
+                    </el-chip>
+                  </div>
+                </div>
+
+                <div v-else class="form-group">
                   <label>场次 ID (Session_lngSessionId)</label>
                   <el-input-number
                     v-model="seatMapForm.session_id"
@@ -314,22 +330,22 @@ Site Id = 13299"
                         </tr>
                       </thead>
                       <tbody>
-                        <tr v-for="(row, rowIdx) in seatMapData" :key="rowIdx">
-                          <td class="row-index">{{ row.ScreenD_bytGridRowId }}</td>
+                        <tr v-for="vr in visibleRows" :key="vr.rawIdx">
+                          <td class="row-index">{{ vr.row.ScreenD_bytGridRowId }}</td>
                           <td
                             v-for="col in seatMapColumns.slice(0, 20)"
                             :key="col"
                             class="seat-cell"
                             :class="[
-                              getSeatClass(row[col]),
-                              getSeatBatchClass(rowIdx, col),
-                              isSeatModified(row.ScreenD_bytGridRowId, seatMapColumns.indexOf(col) + 1) ? 'seat-modified' : ''
+                              getSeatClass(vr.row[col]),
+                              getSeatBatchClass(vr.rawIdx, col),
+                              isSeatModified(vr.row.ScreenD_bytGridRowId, seatMapColumns.indexOf(col) + 1) ? 'seat-modified' : ''
                             ]"
-                            :data-row-idx="rowIdx"
+                            :data-row-idx="vr.rawIdx"
                             :data-col-name="col"
-                            :style="getSeatCellStyle(rowIdx, col, row[col])"
+                            :style="getSeatCellStyle(vr.rawIdx, col, vr.row[col])"
                           >
-                            {{ row[col] }}
+                            {{ vr.row[col] }}
                           </td>
                           <td v-if="seatMapColumns.length > 20" class="more-cols">...</td>
                         </tr>
@@ -386,6 +402,9 @@ Site Id = 13299"
                             ×
                           </el-button>
                         </div>
+                        <div v-if="batchSessions(batch).length > 1" class="batch-sessions-hint">
+                          📅 跨 {{ batchSessions(batch).length }} 个场次: {{ batchSessions(batch).join(', ') }}
+                        </div>
                         <div class="batch-meta">
                           <span class="batch-count">{{ batch.seats.length }} 个座位</span>
                           <div class="batch-status" @click.stop>
@@ -434,6 +453,11 @@ Site Id = 13299"
                       >
                         <el-table-column prop="rowId" label="行号" width="80" align="center" />
                         <el-table-column prop="colId" label="列号" width="80" align="center" />
+                        <el-table-column prop="sessionId" label="场次" width="100" align="center">
+                          <template #default="{ row }">
+                            <el-tag size="small" type="warning">Session {{ row.sessionId }}</el-tag>
+                          </template>
+                        </el-table-column>
                         <el-table-column label="批次" width="120" align="center">
                           <template #default="{ row }">
                             <el-tag
@@ -463,57 +487,88 @@ Site Id = 13299"
             </div>
 
             <div v-if="selectedType === 'custom'" class="form-content">
-              <div class="form-group">
-                <label>SQL 类型 *</label>
-                <el-select v-model="customForm.sql_type" style="width: 100%">
-                  <el-option label="SELECT" value="select" />
-                  <el-option label="INSERT" value="insert" />
-                  <el-option label="UPDATE" value="update" />
-                  <el-option label="DELETE" value="delete" />
-                </el-select>
-              </div>
-              <div class="form-group">
-                <label>表名称 *</label>
-                <el-input v-model="customForm.table_name" placeholder="例如: Sys_User" />
+              <div class="script-toolbar">
+                <el-input
+                  v-model="customScriptName"
+                  placeholder="脚本名称(可选,用于保存)"
+                  class="script-name-input"
+                  clearable
+                />
+                <el-button size="small" type="success" @click="handleSaveScript">保存脚本</el-button>
+                <el-upload
+                  :auto-upload="false"
+                  :show-file-list="false"
+                  accept=".sql,.md"
+                  :on-change="handleLoadScript"
+                >
+                  <el-button size="small">加载脚本</el-button>
+                </el-upload>
               </div>
 
-              <div v-if="customForm.sql_type === 'select' || customForm.sql_type === 'insert'" class="form-group">
-                <label>字段 (逗号分隔)</label>
-                <el-input v-model="customForm.fields_text" placeholder="例如: UserId, UserName, Email" />
-              </div>
-
-              <div v-if="customForm.sql_type === 'insert' || customForm.sql_type === 'update'" class="form-group">
-                <label>字段值</label>
-                <div class="key-value-inputs">
-                  <div v-for="(field, index) in customForm.fields_array" :key="index" class="key-value-row">
-                    <el-input v-model="customForm.fields_array[index]" placeholder="字段名" style="flex: 1" />
-                    <span>=</span>
-                    <el-input v-model="customForm.values_array[index]" placeholder="值" style="flex: 1" />
-                    <el-button type="danger" @click="removeFieldPair(index)">删除</el-button>
-                  </div>
-                  <el-button type="primary" @click="addFieldPair">添加字段</el-button>
+              <div class="form-group">
+                <label>脚本模板 * <span class="label-hint" v-pre>(使用 {{参数名}} 引用参数)</span></label>
+                <el-input
+                  v-model="customScript"
+                  type="textarea"
+                  :rows="10"
+                  placeholder="示例: UPDATE tblSession_Row_Allocation SET SessionRA_intSeatStatus01 = {{status}} WHERE Session_lngSessionId = {{session_id}} AND ScreenD_bytGridRowId = {{row_id}};"
+                />
+                <div class="param-hints">
+                  <span v-if="undefinedParamNames.length" class="hint-error">
+                    未定义参数: {{ undefinedParamNames.join(', ') }}
+                  </span>
+                  <span v-if="unusedParamNames.length" class="hint-warn">
+                    未使用参数: {{ unusedParamNames.join(', ') }}
+                  </span>
                 </div>
               </div>
 
               <div class="form-group">
-                <label>查询条件</label>
-                <div v-for="(condition, index) in customForm.conditions" :key="index" class="condition-row">
-                  <el-input v-model="condition.column" placeholder="列名" style="flex: 2" />
-                  <el-select v-model="condition.operator" style="width: 80px">
-                    <el-option label="=" value="=" />
-                    <el-option label="!=" value="!=" />
-                    <el-option label=">" value=">" />
-                    <el-option label="<" value="<" />
+                <label>参数区 (共 {{ customParamRows.length }} 个)</label>
+                <div class="param-toolbar">
+                  <el-button size="small" type="primary" @click="addParamRow">＋ 增加参数</el-button>
+                  <el-button size="small" :disabled="customParamRows.length === 0" @click="removeLastParamRow">
+                    － 减少参数
+                  </el-button>
+                  <span v-if="excelRows.length" class="param-source-hint">
+                    已从 Excel 导入 {{ excelRows.length }} 行, 将批量生成 {{ excelRows.length }} 条 SQL
+                  </span>
+                  <el-button v-if="excelRows.length" size="small" link type="warning" @click="clearExcelRows">
+                    清除导入
+                  </el-button>
+                </div>
+
+                <div class="param-row" v-for="(p, idx) in customParamRows" :key="idx">
+                  <el-input v-model="p.name" placeholder="参数名" class="param-name" />
+                  <el-select v-model="p.type" class="param-type">
+                    <el-option label="字符串" value="string" />
+                    <el-option label="数字" value="number" />
+                    <el-option label="日期" value="date" />
+                    <el-option label="标识符" value="identifier" />
                   </el-select>
-                  <el-input v-model="condition.value" placeholder="值" style="flex: 2" />
-                  <el-button type="danger" @click="removeCondition(index)">删除</el-button>
+                  <el-input v-model="p.value" placeholder="参数值" class="param-value" />
                 </div>
-                <el-button type="primary" @click="addCondition">添加条件</el-button>
+                <div v-if="customParamRows.length === 0" class="param-empty">
+                  暂无参数, 点击"＋ 增加参数"添加
+                </div>
               </div>
 
               <div class="form-group">
-                <el-checkbox v-model="customForm.options.add_transaction">添加事务</el-checkbox>
-                <el-checkbox v-model="customForm.options.uppercase_keywords">关键字大写</el-checkbox>
+                <label>从 Excel 导入参数 (首行为参数名, 每行一组值)</label>
+                <el-upload
+                  :auto-upload="false"
+                  :show-file-list="true"
+                  :file-list="paramFileList"
+                  :limit="1"
+                  accept=".xlsx,.xlsm"
+                  :on-change="handleParamExcelChange"
+                  :on-remove="handleParamFileRemove"
+                >
+                  <el-button size="small">选择 Excel 文件</el-button>
+                  <template #tip>
+                    <div class="upload-tip">仅支持 .xlsx, 导入后每行生成一条 SQL</div>
+                  </template>
+                </el-upload>
               </div>
             </div>
           </div>
@@ -572,6 +627,30 @@ Site Id = 13299"
         </div>
       </div>
     </div>
+
+    <el-dialog v-model="saveDialogVisible" title="保存脚本" width="420px">
+      <el-form label-width="80px">
+        <el-form-item label="脚本名称">
+          <el-input v-model="customScriptName" placeholder="未命名脚本" />
+        </el-form-item>
+        <el-form-item label="文件格式">
+          <el-radio-group v-model="saveFormat">
+            <el-radio value="sql">.sql (SQL 脚本)</el-radio>
+            <el-radio value="md">.md (Markdown)</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="保存内容">
+          <div class="save-preview">
+            <div>SQL 脚本: {{ customScript.length }} 字符</div>
+            <div>参数定义: {{ customParamRows.filter(p => p.name.trim()).length }} 个</div>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="saveDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="confirmSaveScript">下载</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -655,18 +734,255 @@ const seatEditList = ref<Array<{
   statusValue: number
 }>>([])
 
-const customForm = reactive({
-  sql_type: 'select',
-  table_name: '',
-  fields_text: '',
-  fields_array: [''],
-  values_array: [''],
-  conditions: [] as Array<{ column: string; operator: string; value: string }>,
-  options: {
-    add_transaction: false,
-    uppercase_keywords: false
+interface CustomParam {
+  name: string
+  type: string
+  value: string
+}
+
+const customScript = ref('')
+const customScriptName = ref('')
+const customParamRows = ref<CustomParam[]>([])
+const excelRows = ref<Array<Record<string, any>>>([])
+const paramFileList = ref<any[]>([])
+const saveDialogVisible = ref(false)
+const saveFormat = ref<'sql' | 'md'>('sql')
+
+const definedParamNames = computed(() =>
+  customParamRows.value.map(p => p.name.trim()).filter(Boolean)
+)
+
+const usedParamNames = computed(() => {
+  const found: string[] = []
+  const re = /\{\{\s*([^{}\s]+)\s*\}\}/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(customScript.value)) !== null) {
+    if (!found.includes(m[1])) found.push(m[1])
   }
+  return found
 })
+
+const undefinedParamNames = computed(() =>
+  usedParamNames.value.filter(n => !definedParamNames.value.includes(n))
+)
+
+const unusedParamNames = computed(() =>
+  definedParamNames.value.filter(n => !usedParamNames.value.includes(n))
+)
+
+const addParamRow = () => {
+  customParamRows.value.push({ name: '', type: 'string', value: '' })
+}
+
+const removeLastParamRow = () => {
+  if (customParamRows.value.length > 0) customParamRows.value.pop()
+}
+
+const inferParamType = (value: any): string => {
+  if (typeof value === 'number') return 'number'
+  if (value == null) return 'string'
+  const text = String(value).trim()
+  if (/^-?\d+(\.\d+)?$/.test(text)) return 'number'
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return 'date'
+  return 'string'
+}
+
+const clearExcelRows = () => {
+  excelRows.value = []
+  paramFileList.value = []
+  ElMessage.info('已清除 Excel 导入数据')
+}
+
+const handleParamFileRemove = () => {
+  paramFileList.value = []
+  excelRows.value = []
+}
+
+// ============ 脚本保存/加载 ============
+
+const downloadTextFile = (filename: string, content: string, mime: string) => {
+  const blob = new Blob(['\ufeff' + content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
+const buildSqlFile = (name: string, now: string, script: string, params: CustomParam[]): string => {
+  const lines = [
+    '-- ==========================================',
+    '-- MyTeamTools 自定义脚本',
+    `-- 名称: ${name}`,
+    `-- 保存时间: ${now}`,
+    '-- =========================================='
+  ]
+  for (const p of params) {
+    lines.push(`-- @param name=${p.name} type=${p.type} value=${p.value ?? ''}`)
+  }
+  lines.push('-- ==========================================')
+  lines.push('')
+  lines.push(script)
+  return lines.join('\n')
+}
+
+const buildMdFile = (name: string, now: string, script: string, params: CustomParam[]): string => {
+  const lines = [
+    `# ${name}`,
+    '',
+    `> 保存时间: ${now}`,
+    '',
+    '## 参数定义',
+    '',
+    '| 参数名 | 类型 | 默认值 |',
+    '|--------|------|--------|'
+  ]
+  if (params.length === 0) {
+    lines.push('| （无参数） | - | - |')
+  } else {
+    for (const p of params) {
+      const v = (p.value ?? '').replace(/\|/g, '\\|')
+      lines.push(`| ${p.name} | ${p.type} | ${v} |`)
+    }
+  }
+  lines.push('')
+  lines.push('## SQL 脚本')
+  lines.push('')
+  lines.push('```sql')
+  lines.push(script)
+  lines.push('```')
+  lines.push('')
+  return lines.join('\n')
+}
+
+const handleSaveScript = () => {
+  if (!customScript.value.trim()) {
+    ElMessage.warning('脚本内容为空,无法保存')
+    return
+  }
+  saveDialogVisible.value = true
+}
+
+const confirmSaveScript = () => {
+  const name = customScriptName.value.trim() || 'custom-script'
+  const safeName = name.replace(/[\\/:*?"<>|]/g, '_')
+  const now = new Date().toLocaleString('zh-CN', { hour12: false })
+  const params = customParamRows.value.filter(p => p.name.trim())
+
+  let content: string
+  let ext: string
+  let mime: string
+
+  if (saveFormat.value === 'sql') {
+    content = buildSqlFile(name, now, customScript.value, params)
+    ext = 'sql'
+    mime = 'text/plain;charset=utf-8'
+  } else {
+    content = buildMdFile(name, now, customScript.value, params)
+    ext = 'md'
+    mime = 'text/markdown;charset=utf-8'
+  }
+
+  downloadTextFile(`${safeName}.${ext}`, content, mime)
+  saveDialogVisible.value = false
+  ElMessage.success(`已下载 ${safeName}.${ext}`)
+}
+
+const parseSqlFile = (text: string): { name: string; params: CustomParam[]; script: string } => {
+  const lines = text.split(/\r?\n/)
+  const params: CustomParam[] = []
+  let name = ''
+  let scriptStartIdx = 0
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const nameMatch = line.match(/^--\s*名称:\s*(.+?)\s*$/)
+    if (nameMatch) {
+      name = nameMatch[1]
+      continue
+    }
+    const paramMatch = line.match(/^--\s*@param\s+name=(\S+)\s+type=(\S+)\s+value=(.*)$/)
+    if (paramMatch) {
+      params.push({ name: paramMatch[1], type: paramMatch[2], value: paramMatch[3] })
+      continue
+    }
+    if (line.trim() !== '' && !line.trim().startsWith('--')) {
+      scriptStartIdx = i
+      break
+    }
+  }
+
+  const script = lines.slice(scriptStartIdx).join('\n').trim()
+  return { name, params, script }
+}
+
+const parseMdFile = (text: string): { name: string; params: CustomParam[]; script: string } => {
+  const nameMatch = text.match(/^#\s+(.+?)\s*$/m)
+  const name = nameMatch ? nameMatch[1] : ''
+
+  const params: CustomParam[] = []
+  // 先把转义的 \| 占位,避免被当成表格列分隔符
+  const PIPE = '\u0001'
+  const protectedText = text.replace(/\\\|/g, PIPE)
+  const paramRowRe = /^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|\s*$/gm
+  let m: RegExpExecArray | null
+  while ((m = paramRowRe.exec(protectedText)) !== null) {
+    const n = m[1].trim().replace(/\u0001/g, '|')
+    const t = m[2].trim()
+    const v = m[3].trim().replace(/\u0001/g, '|')
+    if (n === '参数名' || n.startsWith('--') || n === '（无参数）') continue
+    params.push({ name: n, type: t, value: v })
+  }
+
+  const sqlMatch = text.match(/```sql\s*\n([\s\S]*?)```/)
+  const script = sqlMatch ? sqlMatch[1].trim() : ''
+
+  return { name, params, script }
+}
+
+const handleLoadScript = async (file: any) => {
+  if (!file?.raw) return
+  const filename: string = file.name || ''
+  const ext = filename.split('.').pop()?.toLowerCase()
+  if (ext !== 'sql' && ext !== 'md') {
+    ElMessage.error('仅支持 .sql 或 .md 文件')
+    return
+  }
+
+  let text: string
+  try {
+    text = await file.raw.text()
+  } catch (e: any) {
+    ElMessage.error('读取文件失败: ' + (e?.message || ''))
+    return
+  }
+
+  let result: { name: string; params: CustomParam[]; script: string }
+  try {
+    result = ext === 'sql' ? parseSqlFile(text) : parseMdFile(text)
+  } catch (e: any) {
+    ElMessage.error('文件解析失败: ' + (e?.message || ''))
+    return
+  }
+
+  if (!result.script) {
+    ElMessage.warning('未在文件中解析到 SQL 脚本内容')
+    return
+  }
+
+  customScriptName.value = result.name
+  customScript.value = result.script
+  customParamRows.value = result.params
+  excelRows.value = []
+  paramFileList.value = []
+
+  ElMessage.success(
+    `已加载脚本"${result.name || filename}", ${result.params.length} 个参数`
+  )
+}
 
 const sessionForm = reactive({
   session_ids: '',
@@ -684,6 +1000,21 @@ const seatMapForm = reactive({
 const seatMapFileList = ref<any[]>([])
 const seatMapData = ref<any[]>([])
 const seatMapColumns = ref<string[]>([])
+const seatMapSessions = ref<number[]>([])
+const activeSessionId = ref<number | null>(null)
+
+const hasMultiSession = computed(() => seatMapSessions.value.length > 1)
+
+const visibleRows = computed<VisibleRow[]>(() => {
+  if (!seatMapData.value.length) return []
+  return seatMapData.value
+    .map((row, rawIdx) => ({
+      rawIdx,
+      row,
+      sessionId: row?.Session_lngSessionId
+    }))
+    .filter(item => !hasMultiSession.value || item.sessionId === activeSessionId.value)
+})
 
 interface SeatBatch {
   id: string
@@ -691,7 +1022,13 @@ interface SeatBatch {
   status: number
   statusDesc: string
   color: string
-  seats: Array<{ rowIdx: number; col: string }>
+  seats: Array<{ rowIdx: number; col: string; sessionId?: number }>
+}
+
+interface VisibleRow {
+  rawIdx: number
+  row: any
+  sessionId: number
 }
 
 const BATCH_PALETTE = ['#409EFF', '#F56C6C', '#67C23A', '#E6A23C', '#909399', '#9c27b0', '#00bcd4']
@@ -844,7 +1181,6 @@ const generateSql = async () => {
       endpoint = '/update-seat-status'
       requestData = { seats: seatEditList.value }
     } else if (selectedType.value === 'seatmap') {
-      // 诊断 modifiedSeatsList 为空的具体原因
       if (modifiedSeatsList.value.length === 0) {
         const filledBatches = batches.value.filter(b => b.seats.length > 0)
         const emptyStatusBatches = filledBatches
@@ -865,34 +1201,41 @@ const generateSql = async () => {
         return
       }
 
+      const sids = [...new Set(modifiedSeatsList.value.map(s => s.sessionId))].filter(Boolean)
       const excelSessionId = seatMapData.value[0]?.Session_lngSessionId
       const sessionId = seatMapForm.session_id || excelSessionId
 
       endpoint = '/generate-seatmap-sql'
       requestData = {
         modified_seats: modifiedSeatsList.value,
-        session_id: sessionId
+        session_id: sessionId,
+        session_ids: sids
       }
+      console.log('[Seatmap Generate] sessions:', sids, 'count:', modifiedSeatsList.value.length)
     } else if (selectedType.value === 'custom') {
-      endpoint = '/generate-custom'
-      const fieldsArray = customForm.fields_text
-        ? customForm.fields_text.split(',').map(s => s.trim()).filter(s => s)
-        : customForm.fields_array.filter(s => s)
-
-      const valuesObject: Record<string, string> = {}
-      for (let i = 0; i < fieldsArray.length; i++) {
-        if (fieldsArray[i] && customForm.values_array[i]) {
-          valuesObject[fieldsArray[i]] = customForm.values_array[i]
-        }
+      if (!customScript.value.trim()) {
+        ElMessage.warning('请输入脚本模板')
+        loading.value = false
+        return
+      }
+      if (undefinedParamNames.value.length > 0) {
+        ElMessage.error(`脚本引用了未定义的参数: ${undefinedParamNames.value.join(', ')}`)
+        loading.value = false
+        return
+      }
+      if (definedParamNames.value.length === 0) {
+        ElMessage.warning('请先在参数区定义参数')
+        loading.value = false
+        return
       }
 
+      endpoint = '/generate-custom'
       requestData = {
-        sql_type: customForm.sql_type,
-        table_name: customForm.table_name,
-        fields: fieldsArray,
-        values: valuesObject,
-        conditions: customForm.conditions.filter(c => c.column && c.value),
-        options: customForm.options
+        script: customScript.value,
+        params: customParamRows.value
+          .filter(p => p.name.trim())
+          .map(p => ({ name: p.name.trim(), type: p.type, value: p.value })),
+        rows: excelRows.value
       }
     }
 
@@ -1012,38 +1355,56 @@ const resetForm = () => {
     reason: ''
   })
 
-  Object.assign(customForm, {
-    sql_type: 'select',
-    table_name: '',
-    fields_text: '',
-    fields_array: [''],
-    values_array: [''],
-    conditions: [],
-    options: {
-      add_transaction: false,
-      uppercase_keywords: false
-    }
-  })
+  customScript.value = ''
+  customScriptName.value = ''
+  customParamRows.value = []
+  excelRows.value = []
+  paramFileList.value = []
 
   ElMessage.info('已重置')
 }
 
-const addFieldPair = () => {
-  customForm.fields_array.push('')
-  customForm.values_array.push('')
-}
+const handleParamExcelChange = async (file: any) => {
+  if (!file?.raw) return
+  try {
+    const formData = new FormData()
+    formData.append('file', file.raw)
 
-const removeFieldPair = (index: number) => {
-  customForm.fields_array.splice(index, 1)
-  customForm.values_array.splice(index, 1)
-}
+    const response = await axios.post(`${API_BASE}/parse-params-excel`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    })
 
-const addCondition = () => {
-  customForm.conditions.push({ column: '', operator: '=', value: '' })
-}
+    if (response.data.success) {
+      const names: string[] = response.data.param_names || []
+      const rows: Array<Record<string, any>> = response.data.rows || []
+      if (!rows.length) {
+        ElMessage.warning('Excel 中没有数据行')
+        return
+      }
 
-const removeCondition = (index: number) => {
-  customForm.conditions.splice(index, 1)
+      excelRows.value = rows
+
+      const prevTypes = new Map(
+        customParamRows.value.filter(p => p.name.trim()).map(p => [p.name.trim(), p.type])
+      )
+      const first = rows[0] || {}
+      customParamRows.value = names.map(name => ({
+        name,
+        type: prevTypes.get(name) || inferParamType(first[name]),
+        value: first[name] == null ? '' : String(first[name])
+      }))
+
+      ElMessage.success(
+        `已导入 ${rows.length} 行数据, ${names.length} 个参数, 将批量生成 ${rows.length} 条 SQL`
+      )
+    } else {
+      ElMessage.error(response.data.message || '解析参数 Excel 失败')
+    }
+  } catch (error: any) {
+    ElMessage.error(
+      '解析参数 Excel 失败: ' + (error?.response?.data?.detail || error.message || '未知错误')
+    )
+  }
 }
 
 const handleSeatMapFileChange = async (file: any) => {
@@ -1058,9 +1419,20 @@ const handleSeatMapFileChange = async (file: any) => {
     if (response.data.success) {
       seatMapData.value = response.data.data
       seatMapColumns.value = response.data.columns
+      seatMapSessions.value = response.data.sessions || []
+
+      if (seatMapSessions.value.length > 1) {
+        activeSessionId.value = seatMapSessions.value[0]
+        ElMessage.success(
+          `已加载 ${seatMapData.value.length} 行, 共 ${seatMapSessions.value.length} 个场次, 当前显示 session ${activeSessionId.value}`
+        )
+      } else {
+        activeSessionId.value = seatMapSessions.value[0] ?? null
+        ElMessage.success(`已加载 ${seatMapData.value.length} 行座位数据`)
+      }
+
       batches.value.forEach(b => { b.seats = [] })
       modifiedSeats.value.clear()
-      ElMessage.success(`已加载 ${seatMapData.value.length} 行座位数据`)
     }
   } catch (error: any) {
     ElMessage.error('解析座位图失败: ' + (error.message || '未知错误'))
@@ -1070,6 +1442,8 @@ const handleSeatMapFileChange = async (file: any) => {
 const clearSeatMapData = () => {
   seatMapData.value = []
   seatMapColumns.value = []
+  seatMapSessions.value = []
+  activeSessionId.value = null
   batches.value.forEach(b => { b.seats = [] })
   modifiedSeats.value.clear()
   modifiedSeatsList.value = []
@@ -1110,8 +1484,10 @@ const getSeatClass = (status: number | null) => {
 }
 
 const isSeatModified = (rowId: number, colId: number) => {
-  return modifiedSeatsList.value.some(
-    seat => seat.rowId === rowId && seat.colId === colId
+  const sid = activeSessionId.value
+  return modifiedSeatsList.value.some(seat =>
+    (sid == null || seat.sessionId == null || seat.sessionId === sid) &&
+    seat.rowId === rowId && seat.colId === colId
   )
 }
 
@@ -1186,6 +1562,12 @@ const totalSelectedCount = computed(() =>
   batches.value.reduce((sum, b) => sum + b.seats.length, 0)
 )
 
+const batchSessions = (batch: SeatBatch): number[] => {
+  const sids = new Set<number>()
+  batch.seats.forEach(s => { if (s.sessionId != null) sids.add(s.sessionId) })
+  return [...sids].sort((a, b) => a - b)
+}
+
 const selectionStyle = computed(() => {
   const x = Math.min(selectionRect.x1, selectionRect.x2)
   const y = Math.min(selectionRect.y1, selectionRect.y2)
@@ -1224,31 +1606,41 @@ const removeBatch = (id: string) => {
   }
 }
 
-const findSeatBatch = (rowIdx: number, col: string): SeatBatch | undefined =>
-  batches.value.find(b => b.seats.some(s => s.rowIdx === rowIdx && s.col === col))
+const seatMatchedBySession = (batchSeat: { rowIdx: number; col: string; sessionId?: number }, rowIdx: number, col: string, sessionId?: number) => {
+  if (sessionId !== undefined && sessionId !== null &&
+      batchSeat.sessionId !== undefined && batchSeat.sessionId !== null) {
+    return batchSeat.rowIdx === rowIdx && batchSeat.col === col && batchSeat.sessionId === sessionId
+  }
+  return batchSeat.rowIdx === rowIdx && batchSeat.col === col
+}
+
+const findSeatBatch = (rowIdx: number, col: string, sessionId?: number): SeatBatch | undefined =>
+  batches.value.find(b => b.seats.some(s => seatMatchedBySession(s, rowIdx, col, sessionId)))
 
 const addSeatToActiveBatch = (rowIdx: number, col: string) => {
-  const existing = findSeatBatch(rowIdx, col)
+  const sid = activeSessionId.value ?? seatMapData.value[rowIdx]?.Session_lngSessionId
+  const existing = findSeatBatch(rowIdx, col, sid)
   const target = activeBatch.value
   if (!target) return
-  if (existing && existing.id === target.id) return  // 已在当前批次
+  if (existing && existing.id === target.id) return
   if (existing) {
-    // 座位已在其它批次,从其它批次移除
-    existing.seats = existing.seats.filter(s => !(s.rowIdx === rowIdx && s.col === col))
+    existing.seats = existing.seats.filter(s => !seatMatchedBySession(s, rowIdx, col, sid))
   }
-  if (!target.seats.some(s => s.rowIdx === rowIdx && s.col === col)) {
-    target.seats.push({ rowIdx, col })
+  if (!target.seats.some(s => seatMatchedBySession(s, rowIdx, col, sid))) {
+    target.seats.push({ rowIdx, col, sessionId: sid })
   }
 }
 
 const removeSeatFromBatch = (rowIdx: number, col: string) => {
-  const b = findSeatBatch(rowIdx, col)
+  const sid = activeSessionId.value ?? seatMapData.value[rowIdx]?.Session_lngSessionId
+  const b = findSeatBatch(rowIdx, col, sid)
   if (!b) return
-  b.seats = b.seats.filter(s => !(s.rowIdx === rowIdx && s.col === col))
+  b.seats = b.seats.filter(s => !seatMatchedBySession(s, rowIdx, col, sid))
 }
 
 const toggleSeatInActiveBatch = (rowIdx: number, col: string) => {
-  const existing = findSeatBatch(rowIdx, col)
+  const sid = activeSessionId.value ?? seatMapData.value[rowIdx]?.Session_lngSessionId
+  const existing = findSeatBatch(rowIdx, col, sid)
   if (existing && existing.id === activeBatchId.value) {
     removeSeatFromBatch(rowIdx, col)
   } else {
@@ -1288,14 +1680,14 @@ const statusDescription = {
 const selectAllSeats = () => {
   const target = activeBatch.value
   if (!target) return
-  seatMapData.value.forEach((row, rowIdx) => {
+  visibleRows.value.forEach(vr => {
     seatMapColumns.value.forEach(col => {
       if (col.startsWith('SessionRA_intSeatStatus')) {
-        addSeatToActiveBatch(rowIdx, col)
+        addSeatToActiveBatch(vr.rawIdx, col)
       }
     })
   })
-  ElMessage.success(`已将全选座位加入批次"${target.name}"`)
+  ElMessage.success(`已将当前场次 ${activeSessionId.value ?? '全部'} 的全部座位加入批次"${target.name}"`)
 }
 
 const clearSelection = () => {
@@ -1312,14 +1704,15 @@ const applyStatusChange = () => {
       return
     }
     batch.seats.forEach(seat => {
-      const key = `${seat.rowIdx}-${seat.col}`
+      const sid = seat.sessionId ?? activeSessionId.value ?? seatMapData.value[seat.rowIdx]?.Session_lngSessionId
+      const key = `${sid}::${seat.rowIdx}-${seat.col}`
       const oldValue = seatMapData.value[seat.rowIdx][seat.col]
       const newValue = batch.status
       const colIdx = seatMapColumns.value.indexOf(seat.col)
       const colId = colIdx + 1
       const rowId = seatMapData.value[seat.rowIdx].ScreenD_bytGridRowId
 
-      // 应用:更新 seatMapData(本地状态)
+      // 本地预览更新
       seatMapData.value[seat.rowIdx][seat.col] = newValue
 
       modifiedSeats.value.set(`${batch.id}::${key}`, {
@@ -1329,45 +1722,38 @@ const applyStatusChange = () => {
         colId,
         rowId,
         newValue,
-        oldValue
+        oldValue,
+        sessionId: sid
       })
 
       const existingIdx = modifiedSeatsList.value.findIndex(
-        item => item.rowId === rowId && item.colId === colId
+        item => item.sessionId === sid && item.rowId === rowId && item.colId === colId
       )
 
       const desc = statusDescription[newValue as keyof typeof statusDescription] || `状态${newValue}`
 
+      const entry = {
+        rowId: rowId as number,
+        colId,
+        oldValue: oldValue as number,
+        newValue,
+        statusDesc: desc,
+        colName: seat.col,
+        batchId: batch.id,
+        batchName: batch.name,
+        batchColor: batch.color,
+        sessionId: sid
+      }
+
       if (existingIdx >= 0) {
-        modifiedSeatsList.value[existingIdx] = {
-          rowId: rowId as number,
-          colId,
-          oldValue: oldValue as number,
-          newValue,
-          statusDesc: desc,
-          colName: seat.col,
-          batchId: batch.id,
-          batchName: batch.name,
-          batchColor: batch.color
-        }
+        modifiedSeatsList.value[existingIdx] = entry
       } else {
-        modifiedSeatsList.value.push({
-          rowId: rowId as number,
-          colId,
-          oldValue: oldValue as number,
-          newValue,
-          statusDesc: desc,
-          colName: seat.col,
-          batchId: batch.id,
-          batchName: batch.name,
-          batchColor: batch.color
-        })
+        modifiedSeatsList.value.push(entry)
       }
       totalApplied++
     })
   })
 
-  // 仅在有成功应用时才清空批次,避免状态值空被跳过的座位被丢弃
   if (totalApplied > 0) {
     batches.value.forEach(b => { b.seats = [] })
   }
@@ -1378,7 +1764,6 @@ const applyStatusChange = () => {
       `请补填状态值后再次点击"应用修改"`
     )
   } else if (skippedBatches.length > 0 && totalApplied === 0) {
-    // 全部因状态值空被跳过 -> 关键错误,告诉用户为什么"生成 SQL"会失败
     const skippedBatchesWithSeats = batches.value
       .filter(b => b.seats.length > 0 &&
         (b.status === null || b.status === undefined || Number.isNaN(b.status)))
@@ -1388,7 +1773,10 @@ const applyStatusChange = () => {
       `请先在批次卡片中输入状态值(0-999),然后再次点击"应用修改"`
     )
   } else if (totalApplied > 0) {
-    ElMessage.success(`已更新 ${totalApplied} 个座位状态`)
+    // 汇总:跨 session 时显示多场次
+    const sids = [...new Set(modifiedSeatsList.value.map(s => s.sessionId))].filter(Boolean)
+    const sessionTip = sids.length > 1 ? `(跨 ${sids.length} 个场次)` : ''
+    ElMessage.success(`已更新 ${totalApplied} 个座位状态 ${sessionTip}`)
   } else {
     ElMessage.warning('请先在座位图中框选或单击座位加入批次')
   }
@@ -1546,6 +1934,94 @@ const applyStatusChange = () => {
   color: #333;
   font-weight: 600;
   font-size: 14px;
+}
+
+.label-hint {
+  font-weight: 400;
+  color: #909399;
+  font-size: 12px;
+}
+
+.param-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.param-source-hint {
+  font-size: 12px;
+  color: #67c23a;
+}
+
+.param-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.param-name {
+  flex: 1.2;
+}
+
+.param-type {
+  width: 120px;
+  flex: none;
+}
+
+.param-value {
+  flex: 1.5;
+}
+
+.param-empty {
+  padding: 10px;
+  text-align: center;
+  font-size: 13px;
+  color: #909399;
+  background: #f5f7fa;
+  border-radius: 4px;
+}
+
+.param-hints {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.hint-error {
+  color: #f56c6c;
+}
+
+.hint-warn {
+  color: #e6a23c;
+}
+
+.upload-tip {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.script-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 15px;
+}
+
+.script-name-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.save-preview {
+  font-size: 13px;
+  color: #606266;
+  line-height: 1.6;
 }
 
 .form-row {
@@ -1904,6 +2380,27 @@ const applyStatusChange = () => {
   align-self: center;
   min-width: 120px;
   height: 60px;
+}
+
+.session-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.session-chip {
+  cursor: pointer;
+  user-select: none;
+}
+
+.batch-sessions-hint {
+  margin-top: 4px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #8a6d3b;
+  background: #fdf6ec;
+  border-radius: 4px;
+  line-height: 1.4;
 }
 
 .selection-actions {
