@@ -27,6 +27,12 @@ const routes = [
         name: 'print',
         component: () => import('@/views/print/PrintDebugView.vue'),
         meta: { title: '票版调试' }
+      },
+      {
+        path: '/schedule',
+        name: 'schedule',
+        component: () => import('@/views/schedule/ScheduleCheckView.vue'),
+        meta: { title: '排期检查' }
       }
     ]
   }

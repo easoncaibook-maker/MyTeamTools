@@ -311,29 +311,37 @@ Site Id = 13299"
 
                 <div v-if="seatMapData.length > 0" class="seatmap-preview">
                   <div class="preview-header">
-                    <span>座位图预览 (按住鼠标拖动可框选座位)</span>
+                    <span>座位图预览（拖动框选座位，横向滚动查看全部座位）</span>
                     <el-button size="small" @click="clearSeatMapData">清空数据</el-button>
                   </div>
 
                   <div
                     class="seatmap-table-wrapper"
+                    :style="seatMapWrapperStyle"
                     @mousedown="startSelection"
                   >
-                    <table class="seatmap-table">
+                    <table class="seatmap-table" :style="seatMapTableStyle">
+                      <colgroup>
+                        <col :style="{ width: ROW_INDEX_COL_WIDTH + 'px' }" />
+                        <col
+                          v-for="col in seatMapColumns"
+                          :key="col"
+                          :style="{ width: SEAT_COL_WIDTH + 'px' }"
+                        />
+                      </colgroup>
                       <thead>
                         <tr>
                           <th>行</th>
-                          <th v-for="col in seatMapColumns.slice(0, 20)" :key="col">
+                          <th v-for="col in seatMapColumns" :key="col">
                             {{ col.replace('SessionRA_intSeatStatus', 'S') }}
                           </th>
-                          <th v-if="seatMapColumns.length > 20">...</th>
                         </tr>
                       </thead>
                       <tbody>
                         <tr v-for="vr in visibleRows" :key="vr.rawIdx">
                           <td class="row-index">{{ vr.row.ScreenD_bytGridRowId }}</td>
                           <td
-                            v-for="col in seatMapColumns.slice(0, 20)"
+                            v-for="col in seatMapColumns"
                             :key="col"
                             class="seat-cell"
                             :class="[
@@ -347,7 +355,6 @@ Site Id = 13299"
                           >
                             {{ vr.row[col] }}
                           </td>
-                          <td v-if="seatMapColumns.length > 20" class="more-cols">...</td>
                         </tr>
                       </tbody>
                     </table>
@@ -1014,6 +1021,28 @@ const visibleRows = computed<VisibleRow[]>(() => {
       sessionId: row?.Session_lngSessionId
     }))
     .filter(item => !hasMultiSession.value || item.sessionId === activeSessionId.value)
+})
+
+// 座位图预览列宽（像素）：固定列宽，避免 3 位数字状态值显示拥挤
+const ROW_INDEX_COL_WIDTH = 52
+const SEAT_COL_WIDTH = 40
+// 首屏固定可见的座位列数；超出部分通过横向滚动条查看
+const DEFAULT_VISIBLE_SEAT_COLUMNS = 35
+const seatMapTableStyle = computed(() => {
+  // 每列固定像素宽：列少时 min-width:100% 让表格铺满容器不空旷；
+  // 列多时总宽超过容器，保持列宽不变，通过横向滚动查看全部座位
+  const totalWidth = ROW_INDEX_COL_WIDTH + seatMapColumns.value.length * SEAT_COL_WIDTH
+  return {
+    width: `${totalWidth}px`,
+    minWidth: '100%'
+  }
+})
+const seatMapWrapperStyle = computed(() => {
+  // 限制首屏可见宽度 = 行号列 + 35 个座位列；列更多时表格超出此宽度，触发横向滚动
+  const visibleWidth = ROW_INDEX_COL_WIDTH + DEFAULT_VISIBLE_SEAT_COLUMNS * SEAT_COL_WIDTH
+  return {
+    maxWidth: `${visibleWidth}px`
+  }
 })
 
 interface SeatBatch {
@@ -2165,6 +2194,32 @@ const applyStatusChange = () => {
   border-radius: 8px;
   user-select: none;
   cursor: crosshair;
+  scrollbar-width: auto;
+  scrollbar-color: #7a828e #e5e7eb;
+}
+
+.seatmap-table-wrapper::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+
+.seatmap-table-wrapper::-webkit-scrollbar-track {
+  background: #e5e7eb;
+  border-radius: 7px;
+}
+
+.seatmap-table-wrapper::-webkit-scrollbar-thumb {
+  background: #7a828e;
+  border: 2px solid #e5e7eb;
+  border-radius: 7px;
+}
+
+.seatmap-table-wrapper::-webkit-scrollbar-thumb:hover {
+  background: #4b5563;
+}
+
+.seatmap-table-wrapper::-webkit-scrollbar-corner {
+  background: #e5e7eb;
 }
 
 .selection-rect {
@@ -2179,16 +2234,15 @@ const applyStatusChange = () => {
 
 .seatmap-table {
   border-collapse: collapse;
-  width: 100%;
+  table-layout: fixed;
 }
 
 .seatmap-table th,
 .seatmap-table td {
   border: 1px solid #ddd;
-  padding: 4px;
+  padding: 4px 3px;
   text-align: center;
   font-size: 11px;
-  min-width: 30px;
 }
 
 .seatmap-table th {
@@ -2240,11 +2294,6 @@ const applyStatusChange = () => {
   left: 0;
   font-size: 10px;
   color: #409EFF;
-}
-
-.more-cols {
-  background: #f5f5f5;
-  color: #999;
 }
 
 .seatmap-legend {

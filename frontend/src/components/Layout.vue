@@ -15,6 +15,10 @@
           <span class="nav-icon">🖨️</span>
           <span class="nav-text">票版调试</span>
         </router-link>
+        <router-link to="/schedule" class="nav-item" :class="{ active: $route.path === '/schedule' }">
+          <span class="nav-icon">🗓️</span>
+          <span class="nav-text">排期检查</span>
+        </router-link>
       </nav>
     </aside>
     <main class="main-content">

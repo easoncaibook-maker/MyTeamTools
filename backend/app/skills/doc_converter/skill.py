@@ -1,3 +1,4 @@
+from __future__ import annotations
 from typing import Dict, Any, Optional
 from core import BaseSkill, SkillInfo, SkillInput, SkillOutput
 from core.skill_registry import register_skill
